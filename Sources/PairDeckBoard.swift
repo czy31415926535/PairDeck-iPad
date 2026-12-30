@@ -271,7 +271,6 @@ private struct PDHealth: View {
     @State private var notice = ""
     @State private var code = ""
     @State private var selected: PDProblem?
-    @State private var acknowledged = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {

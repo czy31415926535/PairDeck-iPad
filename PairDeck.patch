@@ -213,6 +213,55 @@
      }
  
      func add(_ request: UNNotificationRequest) {
+--- a/SideStoreSupport/SideStoreClient.swift
++++ b/SideStoreSupport/SideStoreClient.swift
+@@ -66,23 +66,12 @@
+     
+     // call this when no IntentContext exists (when sidestore is loaded in LiveProcess)
+     func callRefreshIntent2(identifier: String, mangledTypeName: String, progressCallback: (Progress)->Void ) async throws {
+-        try await withUnsafeThrowingContinuation { (c: UnsafeContinuation<(), any Error>) in
+-            let parent = PrivateIntentRunner.run(
+-                        identifier: identifier,
+-                        mangledTypeName: mangledTypeName
+-                    ) { result, error in
+-                        print("performAction result=\(String(describing: result)), " +
+-                              "error=\(String(describing: error))")
+-                        if let error {
+-                            c.resume(throwing: error)
+-                        } else {
+-                            c.resume()
+-                        }
+-                    }
+-            if let parent {
+-                progressCallback(parent)
+-            }
++        let result = PDOnce()
++        let parent = PrivateIntentRunner.run(identifier: identifier, mangledTypeName: mangledTypeName) { _, error in
++            result.finish(error)
+         }
++        if let parent { progressCallback(parent) }
++        try await result.wait(seconds: 295)
+     }
+ }
+ 
+@@ -103,7 +92,16 @@
+                 obs?.invalidate()
+                 server.finish(nil)
+             } catch {
+-                server.finish(error.localizedDescription)
++                // Classify locally. Never send the raw account/path/error detail to the host.
++                let ns = error as NSError
++                var category = PDProblem.classify(ns.localizedDescription)
++                if category == .unknown {
++                    let domain = ns.domain.lowercased()
++                    if domain.contains("sidestore") || domain.contains("altstore") || domain.contains("minimuxer") {
++                        category = PDProblem.classify(String(ns.code))
++                    }
++                }
++                server.finish("PD:category:" + category.rawValue)
+             }
+         }
+     }
 --- a/LiveContainerSwiftUI/Models/LCAppModel.swift
 +++ b/LiveContainerSwiftUI/Models/LCAppModel.swift
 @@ -221,7 +221,17 @@
@@ -507,9 +556,24 @@
          appDict[dataUUID] = MultitaskAppInfo(displayName: displayName, dataUUID: dataUUID, bundleId: bundleId)
          openWindow(id: "appView", value: dataUUID)
      }
-@@ -150,8 +164,7 @@
+@@ -106,7 +120,11 @@
+     }
+     
+     func makeUIViewController(context: Context) -> UIViewController {
+-        return AppSceneViewController(bundleId: bundleId, dataUUID: dataUUID, delegate: context.coordinator)
++        // A failed extension initializer reports its error through the delegate
++        // and returns nil. Do not force-unwrap that result.
++        let scene: AppSceneViewController? = AppSceneViewController(bundleId: bundleId, dataUUID: dataUUID, delegate: context.coordinator)
++        if let scene { return scene }
++        return UIViewController()
+     }
+     
+     func updateUIViewController(_ vc: UIViewController, context _: Context) {
+@@ -149,9 +167,9 @@
+                             self.pid = Int(pid)
                          } else {
                              self.errorMessage = error?.localizedDescription
++                            self.show = false
                          }
 -                        DataManager.shared.model.pidCallback?(NSNumber(value: pid), error)
 -                        DataManager.shared.model.pidCallback = nil
@@ -517,7 +581,7 @@
                      }
                  })
                  .background(.black)
-@@ -161,6 +174,8 @@
+@@ -161,6 +179,8 @@
              .navigationTitle(Text("\(appInfo.displayName) - \(String(pid))"))
              .onReceive(pub) { out in
                  if let scene1 = sceneDelegate.window?.windowScene, let scene2 = out.object as? UIWindowScene, scene1 == scene2 {

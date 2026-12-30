@@ -57,6 +57,9 @@ struct PairDeckTests {
             let d = PDProblem.classify(message)
             check(d == expected && !d.title.isEmpty && !d.help.isEmpty, "diagnostic \(message)")
         }
+        for category in PDProblem.allCases {
+            check(PDProblem.classify("PD:category:" + category.rawValue) == category, "private relay")
+        }
         let now = Date(timeIntervalSince1970: 1000)
         let receipt = PDReceipt(.running, at: now)
         check(receipt.checked(at: now.addingTimeInterval(10)).phase == .running, "still running")

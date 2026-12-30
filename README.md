@@ -23,7 +23,7 @@
 
 ### 构建与测试
 
-仅手动运行 Actions → PairDeck iPad；工作流限定公开仓库 main 和标准 xcode-27 环境，无需 Apple 账户或私钥，不执行发布。请检查当前 GitHub 计费规则后自行决定。或在 macOS + Xcode 27.2、Python 3.10+、Node、Git、ldid 上，使用全新的临时目录：
+仅手动运行 Actions → PairDeck iPad；工作流限定公开仓库 main 和标准 macos-26 环境，无需 Apple 账户或私钥，不执行发布。请检查当前 GitHub 计费规则后自行决定。或在 macOS + Xcode 26.6、Python 3.10+、Node、Git、ldid 上，使用全新的临时目录：
 
 ~~~sh
 git clone --no-checkout https://github.com/LiveContainer/LiveContainer.git upstream

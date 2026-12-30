@@ -7,6 +7,9 @@ enum PDProblem: String, CaseIterable {
     case interrupted, busy, timeout, unknown
 
     static func classify(_ message: String) -> Self {
+        if message.hasPrefix("PD:category:"), let category = Self(rawValue: String(message.dropFirst("PD:category:".count))) {
+            return category
+        }
         let m = message.lowercased()
         let codes = Set(m.split(whereSeparator: { !$0.isNumber }).map(String.init))
         func has(_ phrases: String...) -> Bool { phrases.contains { m.contains($0) } }
@@ -96,7 +99,7 @@ struct PDLayout {
     let sideBySide: Bool
 
     static func make(in safe: CGRect, dock: CGFloat, onRight: Bool) -> Self? {
-        guard safe.width.isFinite && safe.height.isFinite && dock.isFinite else { return nil }
+        guard !safe.isNull && !safe.isInfinite && safe.width.isFinite && safe.height.isFinite && dock.isFinite else { return nil }
         // Leave access to the host's toolbar and a collapsed or open dock.
         let rail = min(max(0, dock), 128)
         let gap: CGFloat = 12

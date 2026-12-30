@@ -1,0 +1,528 @@
+--- a/SideStoreSupport/SideStore.swift
++++ b/SideStoreSupport/SideStore.swift
+@@ -15,8 +15,7 @@
+     if UserDefaults.isSideStore() {
+         try await SideStoreIntentCaller.shared.callRefreshIntent(mangledTypeName: mangledTypeName)
+     } else {
+-        RefreshHandler.shared.progress = intentProgress
+-        try await RefreshHandler.shared.startRefresh(identifier: identifier, mangledName: mangledTypeName)
++        try await PairDeckRefreshService.fromIntent(identifier: identifier, typeName: mangledTypeName, progress: intentProgress)
+     }
+ }
+ 
+@@ -61,135 +60,88 @@
+     public func perform() async throws -> some IntentResult & ProvidesDialog
+     {
+         try await performIntentRefresh(identifier: "RefreshAllIntent", mangledTypeName: "9SideStore20RefreshAllAppsIntentV", intentProgress: progress)
+-        return .result(dialog: "All apps have been refreshed.")
++        return .result(dialog: "刷新请求已返回，请在 My Apps 核对各应用到期时间。")
+     }
+     
+ }
+ 
+ 
+-class RefreshHandler: NSObject, RefreshServer {
+-    var c: UnsafeContinuation<(), any Error>? = nil
+-    var launchContinuation: UnsafeContinuation<(), any Error>? = nil
+-    var progress: Progress? = nil
+-    var listener: NSXPCListener? = nil
+-    var sideStorePid: Int32 = 0
+-    var client: RefreshClient? = nil
+-    var ext: NSExtension? = nil
+-    
+-    static var shared = RefreshHandler()
+-    
++// PairDeck: one isolated set of signals for each user/shortcut request.
++final class RefreshHandler: NSObject, RefreshServer, @unchecked Sendable {
++    private let launched = PDOnce()
++    private let completed = PDOnce()
++    private let clientLock = NSLock()
++    private var client: RefreshClient?
++    var progress: Progress?
++
++    private func currentClient() -> RefreshClient? {
++        clientLock.lock()
++        defer { clientLock.unlock() }
++        return client
++    }
++
+     func startRefresh(identifier: String, mangledName: String) async throws {
+-        if sideStorePid <= 0 || getpgid(sideStorePid) <= 0, let c {
+-            c.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore quit unexpectedly"]))
+-            self.c = nil
++        guard let listener = startAnonymousListener(self) else { throw PDOnce.failure("PD:interrupted") }
++        defer { listener.invalidate() }
++        guard let home = getenv("LC_HOME_PATH") else { throw PDOnce.failure("PD:store-folder") }
++        let directory = URL(fileURLWithPath: String(cString: home)).appendingPathComponent("Documents/SideStore")
++        guard let bookmark = bookmarkForURL(directory) else { throw PDOnce.failure("PD:store-folder") }
++        let extensionItem = NSExtensionItem()
++        extensionItem.userInfo = [
++            "selected": "builtinSideStore",
++            "bookmarks": [bookmark],
++            "endpoint": listener.endpoint
++        ]
++        guard let url = UserDefaults.lcMainBundle().builtInPlugInsURL?.appendingPathComponent("LiveProcess.appex"),
++              let bundleID = Bundle(url: url)?.bundleIdentifier else { throw PDOnce.failure("PD:no-extension") }
++        let ext: NSExtension
++        do {
++            let candidate: NSExtension? = try NSExtension(identifier: bundleID)
++            guard let candidate else { throw PDOnce.failure("PD:no-extension") }
++            ext = candidate
++        } catch { throw PDOnce.failure("PD:no-extension") }
++
++        let launchSignal = launched, resultSignal = completed
++        ext.setRequestInterruptionBlock { _ in
++            let error = PDOnce.failure("PD:interrupted")
++            launchSignal.finish(error)
++            resultSignal.finish(error)
+         }
+-        
+-        if c != nil {
+-            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Another refresh task is in progress."])
+-        }
+-        
+-        if listener == nil {
+-            guard let listener = startAnonymousListener(self) else {
+-                return
+-            }
+-            self.listener = listener
+-        }
+-        guard let listener = self.listener else {
+-            return
+-        }
++        // Both callbacks may beat their waiter. Neither is dropped.
++        let start = Task { _ = await ext.beginRequest(withInputItems: [extensionItem]) }
++        defer { start.cancel() }
++        try await launched.wait(seconds: 60)
++        try Task.checkCancellation()
++        guard let client = currentClient() else { throw PDOnce.failure("PD:interrupted") }
++        client.refreshAllApps(withIdentifier: identifier, mangledTypeName: mangledName)
++        try await completed.wait(seconds: 300)
+ 
+-        // launch SideStore if it's not running
+-        if (sideStorePid <= 0 || getpgid(sideStorePid) <= 0) && launchContinuation == nil {
+-            let lcHome = String(cString:getenv("LC_HOME_PATH"))
+-            let sideStoreHomeURL = URL(fileURLWithPath: lcHome).appendingPathComponent("Documents/SideStore")
+-            let bookmarkData = bookmarkForURL(sideStoreHomeURL)!
+-
+-            // start LiveProcess
+-            let extensionItem = NSExtensionItem()
+-            extensionItem.userInfo = [
+-                "selected": "builtinSideStore",
+-                "bookmarks": [bookmarkData],
+-                "endpoint": listener.endpoint
+-            ]
+-
+-            guard let liveProcessURL = UserDefaults.lcMainBundle().builtInPlugInsURL?.appendingPathComponent("LiveProcess.appex"),
+-                  let liveProcessBundle = Bundle(url: liveProcessURL)
+-            else {
+-                NSLog("Unable to locate LiveProcess bundle")
+-                throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to locate LiveProcess bundle. To use the Refresh All Apps shortcut, reinstall LiveContainer+SideStore with LiveProcess installed. If you use SideStore, choose \"Keep App Extensions (Use Main Profile)\". If you use PlumeImpactor, choose \"Only Register Main Bundle\". For other sideloaders, select keep all extensions, i.e. DO NOT Remove any extension."])
+-            }
+-            
+-            var ext : NSExtension?
+-            do {
+-                ext = try NSExtension(identifier: liveProcessBundle.bundleIdentifier)
+-            } catch {
+-                NSLog("Failed to start extension \(error)")
+-                throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to start extension \(error). To use the Refresh All Apps shortcut, reinstall LiveContainer+SideStore with LiveProcess installed. If you use SideStore, choose \"Keep App Extensions (Use Main Profile)\". If you use Impactor, choose \"Only Register Main Bundle\". For other sideloaders, select keep all extensions, i.e. DO NOT Remove any extension."])
+-            }
+-            guard let ext else {
+-                return
+-            }
+-            self.ext = ext
+-            
+-            ext.setRequestInterruptionBlock { uuid in
+-                self.c?.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore quit unexpectedly"]))
+-                self.c = nil
+-                self.sideStorePid = 0
+-                self.launchContinuation = nil
+-            }
+-            
+-            let uuid = await ext.beginRequest(withInputItems: [extensionItem])
+-            sideStorePid = ext.pid(forRequestIdentifier: uuid)
+-            
+-            try await withUnsafeThrowingContinuation { c in
+-                self.launchContinuation = c
+-                DispatchQueue.main.asyncAfter(deadline: .now() + 300) {
+-                    if let c = self.launchContinuation {
+-                        c.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore failed to start in reasonable time"]))
+-                        self.launchContinuation = nil
+-                        ext._kill(9)
+-                    }
+-                }
+-            }
+-        }
+-        self.client?.refreshAllApps(withIdentifier: identifier, mangledTypeName: mangledName)
+-        
+-        try await withUnsafeThrowingContinuation { c in
+-            self.c = c
+-        }
+-        
+-
+-        if let ext {
+-            // kill sidestore after 5s so it won't stay in the background #1821
+-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+-                ext._kill(9)
+-            }
+-        }
+-        
+-    }
+-    
+-    func updateProgress(_ value: Double) {
+-        progress?.completedUnitCount = Int64(value*100)
+-    }
+-    
+-    func finish(_ error: String?) {
+-        if let error {
+-            c?.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: error]))
+-            c = nil
+-        } else {
+-            c?.resume()
+-            c = nil
++        // Retain upstream's delayed shutdown for this specific refresh helper only.
++        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
++            ext._kill(9)
+         }
+     }
+-    
++
++    func updateProgress(_ value: Double) {
++        guard value.isFinite else { return }
++        progress?.completedUnitCount = Int64(min(max(value, 0), 1) * 100)
++    }
++
++    func finish(_ error: String?) {
++        if let error { completed.finish(PDOnce.failure(error)) }
++        else { completed.finish() }
++    }
++
+     func onConnection(_ connection: NSXPCConnection!) {
++        guard let connection else { launched.finish(PDOnce.failure("PD:interrupted")); return }
+         connection.remoteObjectInterface = NSXPCInterface(with: RefreshClient.self)
++        clientLock.lock()
+         client = connection.remoteObjectProxy as? RefreshClient
++        clientLock.unlock()
+     }
+-    
++
+     func finishedLaunching() {
+-        launchContinuation?.resume()
+-        launchContinuation = nil
++        launched.finish()
+     }
+ 
+     func add(_ request: UNNotificationRequest) {
+--- a/LiveContainerSwiftUI/Models/LCAppModel.swift
++++ b/LiveContainerSwiftUI/Models/LCAppModel.swift
+@@ -221,7 +221,17 @@
+     }
+     
+     // You should let LCAppModel.runApp to decide whether to run in multitask mode, but you may override the multitask parameter if necessary
+-    @nonobjc func runApp(multitask: Bool? = nil, containerFolderName : String? = nil, bundleIdOverride : String? = nil, urlStr : String? = nil, forceJIT: Bool? = nil) async throws{
++    @nonobjc func runApp(multitask: Bool? = nil, containerFolderName : String? = nil, bundleIdOverride : String? = nil, urlStr : String? = nil, forceJIT: Bool? = nil, deckToken: UUID? = nil) async throws{
++        // PairDeck: don't let an ordinary launch overwrite a pair's selection.
++        let launchToken: UUID
++        if let deckToken, PDLaunch.gate.owns(deckToken) {
++            launchToken = deckToken
++        } else if deckToken == nil, let single = PDLaunch.gate.enter() {
++            launchToken = single
++        } else {
++            throw "有应用正在启动，请稍等再试。"
++        }
++        defer { if deckToken == nil { PDLaunch.gate.leave(launchToken) } }
+         if isAppRunning {
+             return
+         }
+@@ -244,6 +254,9 @@
+         let currentDataFolder = containerFolderName ?? uiSelectedContainer?.folderName
+         
+         let classicMode = appInfo.defaultClassicMode
++        if deckToken != nil && (classicMode != 0 || multitask != true) {
++            throw "当前应用要求经典模式，不能作为并排窗口启动。"
++        }
+         let multitask = classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false
+         
+         if MultitaskManager.isMultitasking() || multitask,
+@@ -332,6 +345,13 @@
+             }}
+         }
+         try await signApp(force: false)
++        if deckToken != nil {
++            guard !appInfo.isHidden, !appInfo.isLocked,
++                  let currentDataFolder, uiSelectedContainer?.folderName == currentDataFolder,
++                  uiContainers.contains(where: { $0.folderName == currentDataFolder }) else {
++                throw "容器或锁定状态已变化，请重新选择。"
++            }
++        }
+         
+         if let bundleIdOverride {
+             UserDefaults.standard.set(bundleIdOverride, forKey: "selected")
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+@@ -72,7 +72,7 @@
+ 
+     override func viewDidLoad() {
+         super.viewDidLoad()
+-        title = "lc.appList.myApps".loc
++        title = "并舟 PairDeck"
+         navigationController?.navigationBar.prefersLargeTitles = true
+         navigationItem.largeTitleDisplayMode = .always
+         search.searchResultsUpdater = self
+@@ -217,12 +217,25 @@
+                 self?.showHelp()
+             }))
+         }
++        if #available(iOS 16.0, *) {
++            let deck = pdButton()
++            deck.isEnabled = !installing
++            left.insert(deck, at: 0)
++        }
+         navigationItem.leftBarButtonItems = left
+         let link = UIBarButtonItem(image: UIImage(systemName: "link"), primaryAction: UIAction(title: "lc.appList.openLink".loc) { [weak self] _ in
+             Task { await self?.promptForLink() }
+         })
+         link.accessibilityLabel = "lc.appList.openLink".loc
+         var right = [link]
++        if #available(iOS 16.0, *) {
++            let health = UIBarButtonItem(image: UIImage(systemName: "stethoscope"), primaryAction: UIAction(title: "连接诊断") { [weak self] _ in
++                self?.pdShow(connection: true)
++            })
++            health.accessibilityLabel = "SideStore 连接与刷新"
++            health.isEnabled = !installing
++            right.append(health)
++        }
+         if sharedModel.canEditAppGrid {
+             let edit = UIBarButtonItem(image: UIImage(systemName: "square.grid.2x2"), primaryAction: editLayoutAction())
+             edit.accessibilityLabel = "lc.appList.editLayout".loc
+--- a/LiveContainer/Info.plist
++++ b/LiveContainer/Info.plist
+@@ -7,7 +7,9 @@
+ 	<key>MusicHapticsSupported</key>
+ 	<true/>
+ 	<key>CFBundleDisplayName</key>
+-	<string>LiveContainer</string>
++	<string>并舟</string>
++	<key>PairDeckBuild</key>
++	<string>0.1.0</string>
+ 	<key>CFBundleDocumentTypes</key>
+ 	<array>
+ 		<dict>
+--- a/LiveContainerSwiftUI/Utilities/LCUtils.m
++++ b/LiveContainerSwiftUI/Utilities/LCUtils.m
+@@ -20,6 +20,10 @@
+ }
+ @end
+ 
++@protocol PDManualRefresh <NSObject>
+++ (BOOL)performManualRefresh;
++@end
++
+ @implementation LCUtils
+ #pragma mark Certificate & password
+ 
+@@ -37,6 +41,13 @@
+     [[[NSUserDefaults alloc] initWithSuiteName:[LCSharedUtils appGroupID]] setObject:certPassword forKey:@"LCCertificatePassword"];
+ }
+ 
++
++// The optional LCSS support framework is loaded by the upstream host.
+++ (BOOL)pdRequestRefresh {
++    Class service = NSClassFromString(@"PairDeckRefreshService");
++    if (![service respondsToSelector:@selector(performManualRefresh)]) return NO;
++    return [(Class<PDManualRefresh>)service performManualRefresh];
++}
+ 
+ #pragma mark Multitasking
+ + (NSString *)liveProcessBundleIdentifier {
+@@ -82,8 +93,16 @@
+         
+         UIViewController *rootVC = ((UIWindowScene *)UIApplication.sharedApplication.connectedScenes.anyObject).keyWindow.rootViewController;
+         DecoratedAppSceneViewController *launcherView = [[DecoratedAppSceneViewController alloc] initWindowName:displayName bundleId:bundleId dataUUID:dataUUID rootVC:rootVC];
+-        // Wire PID callback
++        // PairDeck: keep a missing/delayed extension from hanging the next launch.
+         launcherView.pidAvailableHandler = completionHandler;
++        __weak DecoratedAppSceneViewController *weakLauncher = launcherView;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++            DecoratedAppSceneViewController *window = weakLauncher;
++            if (!window.pidAvailableHandler) return;
++            void (^reply)(NSNumber *, NSError *) = window.pidAvailableHandler;
++            window.pidAvailableHandler = nil;
++            reply(nil, [NSError errorWithDomain:@"PairDeck" code:408 userInfo:@{NSLocalizedDescriptionKey:@"未收到窗口启动回执。请先核对现有窗口，不要反复打开。"}]);
++        });
+         launcherView.view.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
+         launcherView.view.center = rootVC.view.center;
+     });
+--- a/LiveContainerSwiftUI/Utilities/LCUtils.h
++++ b/LiveContainerSwiftUI/Utilities/LCUtils.h
+@@ -24,6 +24,7 @@
+ @end
+ 
+ @interface LCUtils : NSObject
+++ (BOOL)pdRequestRefresh;
+ 
+ + (void)validateJITLessSetupWithCompletionHandler:(void (^)(BOOL success, NSError *error))completionHandler;
+ + (NSURL *)archiveIPAWithBundleName:(NSString*)newBundleName includingExtraInfoDict:(NSDictionary *)extraInfoDict error:(NSError **)error;
+--- a/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m
++++ b/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m
+@@ -28,6 +28,12 @@
+     _scaleRatio = 1.0;
+     _isMaximized = [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
+     _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
++    if (!_appSceneVC) {
++        // The delegate already enqueued an error. Don't install a nil child.
++        [self.view removeFromSuperview];
++        [self removeFromParentViewController];
++        return self;
++    }
+     self.title = windowName;
+     [self setupDecoratedView];
+     
+@@ -323,7 +329,36 @@
+     }
+ }
+ 
++// Reflow only after both windows have a live, non-PiP scene.
++- (void)pdPlaceInRect:(CGRect)frame {
++    if (!self.appSceneVC.isAppRunning || self.appSceneVC.shouldIgnoreSceneUpdates) return;
++    [self.view.layer removeAllAnimations];
++    self.isMaximized = NO;
++    self.view.hidden = NO;
++    self.view.alpha = 1;
++    self.view.transform = CGAffineTransformIdentity;
++    self.view.layer.borderWidth = 1;
++    self.resizeHandle.alpha = 1;
++    self.maximizeButton.image = [UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right.circle"];
++    self.view.frame = frame;
++    [self updateOriginalFrame];
++    [self updateVerticalConstraints];
++    [self.view setNeedsLayout];
++    [self.view layoutIfNeeded];
++    self.appSceneVC.shouldSkipDebounceOnce = YES;
++    [self.appSceneVC updateFrameWithSettingsBlock:^(UIMutableApplicationSceneSettings *settings) {
++        settings.peripheryInsets = UIEdgeInsetsZero;
++        settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
++    }];
++    [self.view.superview bringSubviewToFront:self.view];
++}
++
+ - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
++    if (self.pidAvailableHandler) {
++        void (^reply)(NSNumber *, NSError *) = self.pidAvailableHandler;
++        self.pidAvailableHandler = nil;
++        reply(nil, [NSError errorWithDomain:@"PairDeck" code:2 userInfo:@{NSLocalizedDescriptionKey:@"窗口在启动完成之前已退出。"}]);
++    }
+     BOOL skipTerminationScreen = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"];
+     BOOL isManual = _isAppTerminationRequested;
+     if(isManual || skipTerminationScreen) {
+@@ -355,7 +390,10 @@
+ - (void)appSceneVC:(AppSceneViewController*)vc didInitializeWithError:(NSError *)error {
+     dispatch_async(dispatch_get_main_queue(), ^{
+         if(error) {
++            void (^reply)(NSNumber *, NSError *) = self.pidAvailableHandler;
++            self.pidAvailableHandler = nil;
+             [vc appTerminationCleanUp];
++            if (reply) { reply(nil, error); return; }
+             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"lc.common.error".loc message:error.localizedDescription preferredStyle:UIAlertControllerStyleAlert];
+             [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.ok".loc style:UIAlertActionStyleCancel handler:nil]];
+             [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.copy".loc style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+@@ -366,7 +404,9 @@
+             self.pid = vc.pid;
+             [self updateOriginalFrame];
+             if (self.pidAvailableHandler) {
+-                self.pidAvailableHandler(@(self.pid), nil);
++                void (^reply)(NSNumber *, NSError *) = self.pidAvailableHandler;
++                self.pidAvailableHandler = nil;
++                reply(@(self.pid), nil);
+             }
+         }
+     });
+--- a/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.h
++++ b/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.h
+@@ -13,6 +13,7 @@
+ @property(nonatomic) BOOL isMaximized;
+ @property(nonatomic) CGFloat scaleRatio;
+ - (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC;
++- (void)pdPlaceInRect:(CGRect)frame NS_SWIFT_NAME(pdPlace(in:));
+ - (void)minimizeWindow;
+ - (void)minimizeWindowPiP;
+ - (void)unminimizeWindowPiP;
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -12,24 +12,29 @@
+ 
+ @objc class MultitaskManager : NSObject {
+     static private var usingMultitaskContainers : [String] = []
++    private static let containerLock = NSLock()
+     
+     @objc class func registerMultitaskContainer(container: String) {
++        containerLock.lock(); defer { containerLock.unlock() }
+         usingMultitaskContainers.append(container)
+     }
+     
+     @objc class func unregisterMultitaskContainer(container: String) {
++        containerLock.lock(); defer { containerLock.unlock() }
+         usingMultitaskContainers.removeAll(where: { c in
+             return c == container
+         })
+     }
+     
+     @objc class func isUsing(container: String) -> Bool {
++        containerLock.lock(); defer { containerLock.unlock() }
+         return usingMultitaskContainers.contains { c in
+             return c == container
+         }
+     }
+     
+     @objc class func isMultitasking() -> Bool {
++        containerLock.lock(); defer { containerLock.unlock() }
+         return usingMultitaskContainers.count > 0
+     }
+ }
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskAppWindow.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskAppWindow.swift
+@@ -23,10 +23,24 @@
+ @objc class MultitaskWindowManager: NSObject {
+     @Environment(\.openWindow) static var openWindow
+     static var appDict: [String: MultitaskAppInfo] = [:]
++    private static var callbacks: [String: (UUID, (NSNumber, Error?) -> Void)] = [:]
++
++    static func pdReply(_ key: String, pid: Int32, error: Error?) {
++        guard let entry = callbacks.removeValue(forKey: key) else { return }
++        if error != nil { appDict.removeValue(forKey: key) }
++        entry.1(NSNumber(value: pid), error)
++    }
+     
+     @objc class func openAppWindow(displayName: String, dataUUID: String, bundleId: String, pidCallback: ((NSNumber, Error?) -> Void)?) {
+         DataManager.shared.model.enableMultipleWindow = true
+-        DataManager.shared.model.pidCallback = pidCallback
++        if let pidCallback {
++            let generation = UUID()
++            callbacks[dataUUID] = (generation, pidCallback)
++            DispatchQueue.main.asyncAfter(deadline: .now() + 45) {
++                guard callbacks[dataUUID]?.0 == generation else { return }
++                pdReply(dataUUID, pid: 0, error: PDOnce.failure("系统窗口启动超时，请先检查现有窗口。"))
++            }
++        }
+         appDict[dataUUID] = MultitaskAppInfo(displayName: displayName, dataUUID: dataUUID, bundleId: bundleId)
+         openWindow(id: "appView", value: dataUUID)
+     }
+@@ -150,8 +164,7 @@
+                         } else {
+                             self.errorMessage = error?.localizedDescription
+                         }
+-                        DataManager.shared.model.pidCallback?(NSNumber(value: pid), error)
+-                        DataManager.shared.model.pidCallback = nil
++                        MultitaskWindowManager.pdReply(appInfo.dataUUID, pid: pid, error: error)
+                     }
+                 })
+                 .background(.black)
+@@ -161,6 +174,8 @@
+             .navigationTitle(Text("\(appInfo.displayName) - \(String(pid))"))
+             .onReceive(pub) { out in
+                 if let scene1 = sceneDelegate.window?.windowScene, let scene2 = out.object as? UIWindowScene, scene1 == scene2 {
++                    MultitaskWindowManager.appDict.removeValue(forKey: appInfo.dataUUID)
++                    MultitaskWindowManager.pdReply(appInfo.dataUUID, pid: 0, error: PDOnce.failure("系统窗口已关闭。"))
+                     show = false
+                 }
+             }

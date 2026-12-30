@@ -1,0 +1,9 @@
+upstream/
+.DS_Store
+*.ipa
+*.mobileprovision
+*.p12
+*.mobiledevicepairing
+*.zip
+*.xcarchive/
+__pycache__/

@@ -293,17 +293,7 @@ private struct PDHealth: View {
                         guidance(reason)
                     }
                     Divider()
-                    row("LiveProcess 扩展", PDLaunch.hasExtension)
-                    row("内置 SideStore", UserDefaults.sideStoreExist())
-                    row("Wi-Fi 路径", wifi.available)
-                    Text("仅检查本机条件，不代表 VPN 可用或配对已验证。此处只记录并舟面板和宿主快捷指令的返回状态。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    if !PDLaunch.hasExtension { guidance(.extensionMissing) }
-                    if wifi.available == false { guidance(.network) }
-                    if windows {
-                        Text("窗口正在运行。为免打断工作，请先保存内容并自行关闭窗口，再刷新或打开 SideStore。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
+                    localConditions(windows: windows)
                     if #available(iOS 17.0, *) {
                         Button { asking = true } label: {
                             Label(running ? "等待刷新回执" : "刷新所有应用…", systemImage: "arrow.triangle.2.circlepath")
@@ -356,6 +346,21 @@ private struct PDHealth: View {
             }
         } message: {
             Text("请确保已连接 LocalDevVPN，并保存所有工作。将调用内置 SideStore 重新签装所管理的应用；可能中断当前应用。不会代你切换 VPN 或清空配对。")
+        }
+    }
+
+    @ViewBuilder
+    private func localConditions(windows: Bool) -> some View {
+        row("LiveProcess 扩展", PDLaunch.hasExtension)
+        row("内置 SideStore", UserDefaults.sideStoreExist())
+        row("Wi-Fi 路径", wifi.available)
+        Text("仅检查本机条件，不代表 VPN 可用或配对已验证。此处只记录并舟面板和宿主快捷指令的返回状态。")
+            .font(.footnote).foregroundStyle(.secondary)
+        if !PDLaunch.hasExtension { guidance(.extensionMissing) }
+        if wifi.available == false { guidance(.network) }
+        if windows {
+            Text("窗口正在运行。为免打断工作，请先保存内容并自行关闭窗口，再刷新或打开 SideStore。")
+                .font(.footnote).foregroundStyle(.secondary)
         }
     }
 

@@ -8,7 +8,7 @@ permissions:
 jobs:
   package:
     if: github.event.repository.private == false && github.ref == 'refs/heads/main'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 25
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
@@ -45,7 +45,7 @@ jobs:
           cd upstream
           xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" \
             -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 \
-            -configuration Release -destination 'generic/platform=iOS' \
+            -configuration Release \
             > "$RUNNER_TEMP/xcode.log" 2>&1 || {
               grep -E -C 3 'error:|fatal error:|Undefined symbols' "$RUNNER_TEMP/xcode.log" | head -240 || true
               tail -28 "$RUNNER_TEMP/xcode.log"
@@ -58,7 +58,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/stage.py assets upstream
-          command -v ldid || brew install ldid
           cd upstream
           bash pairdeck-package.sh > "$RUNNER_TEMP/assemble.log" 2>&1 || { tail -60 "$RUNNER_TEMP/assemble.log"; exit 1; }
           mv LiveContainer+SideStore.ipa ../PairDeck-0.1.0.ipa

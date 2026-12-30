@@ -556,7 +556,14 @@
          appDict[dataUUID] = MultitaskAppInfo(displayName: displayName, dataUUID: dataUUID, bundleId: bundleId)
          openWindow(id: "appView", value: dataUUID)
      }
-@@ -106,7 +120,11 @@
+@@ -101,12 +115,18 @@
+     
+     func makeCoordinator() -> Coordinator {
+         Coordinator(onAppInitialize: onAppInitialize, onExit: {
++            MultitaskWindowManager.appDict.removeValue(forKey: dataUUID)
++            MultitaskWindowManager.pdReply(dataUUID, pid: 0, error: PDOnce.failure("系统窗口已退出。"))
+             show = false
+         })
      }
      
      func makeUIViewController(context: Context) -> UIViewController {
@@ -569,7 +576,7 @@
      }
      
      func updateUIViewController(_ vc: UIViewController, context _: Context) {
-@@ -149,9 +167,9 @@
+@@ -149,9 +169,9 @@
                              self.pid = Int(pid)
                          } else {
                              self.errorMessage = error?.localizedDescription
@@ -581,7 +588,7 @@
                      }
                  })
                  .background(.black)
-@@ -161,6 +179,8 @@
+@@ -161,6 +181,8 @@
              .navigationTitle(Text("\(appInfo.displayName) - \(String(pid))"))
              .onReceive(pub) { out in
                  if let scene1 = sceneDelegate.window?.windowScene, let scene2 = out.object as? UIWindowScene, scene1 == scene2 {

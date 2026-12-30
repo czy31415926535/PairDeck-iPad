@@ -5,7 +5,7 @@ import subprocess
 import hashlib
 import json
 import shutil
-import sys
+import platform
 import plistlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,8 +14,13 @@ PACK = "4a83b9594c13e8f5d2de57433286f7381d4221961bbd4946c0699bcfbaed7e4f"
 # Public, upstream release assets. A nightly tag can move; a digest cannot.
 ASSETS = [
     ("LiveContainer/SideStore", "963596548", "SideStore.ipa", "4eb1b59380f4dab151e76378bef5739c52e5b930b67b64f5ea0ce423d1f29eb4"),
-    ("LiveContainer/dylibify", "474085434", "dylibify", "6d23f6a2fc4d8442f87caa1161aebe6ecaafd0e8c41ce205da007efb04fc82c7")
 ]
+HOST_TOOLS = {
+    "x86_64": ("ProcursusTeam/ldid", "757131751", "ldid", "d15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6"),
+    "arm64": ("ProcursusTeam/ldid", "757140705", "ldid", "99b8c3052c188184e259b9c512f8ceb7c40ca89e44c99bb96b38c4bd635ff4df")
+}
+TOOL_COMMIT = "5daf713df9fb07724510490c88aa8e00061be14a"
+TOOL_SOURCE_SHA = "0c30a8bd4088aa891eb172c5d3a3e185cc9d00572b60c7b29f30e08c6245acd8"
 
 def require(ok, why):
     if not ok:
@@ -72,23 +77,38 @@ def package_source(target):
             lines.append("mv ../SideStore.ipa .")
         elif line.startswith(("rm -r .zsign_cache", "find payloadlc/", "brew install ldid")):
             continue
+        elif line.startswith("ldid "):
+            lines.append("./" + line)
         else:
             lines.append(line)
     require(not any(l.startswith("wget ") for l in lines), "Unpinned download")
     with (target / "pairdeck-package.sh").open("x", encoding="utf-8", newline="\n") as f:
         f.write("set -euo pipefail\n"+"\n".join(lines)+"\n")
 
+def fetch(url, output, digest):
+    require(not output.exists(), "Refusing to replace an asset")
+    subprocess.run(["curl","--proto","=https","--proto-redir","=https","--fail","--location","--silent","--show-error","--retry","2",
+                    "--max-time","120","--header","Accept: application/octet-stream",
+                    url,"--output",str(output)],check=True)
+    require(hashlib.sha256(output.read_bytes()).hexdigest()==digest,"Asset mismatch: "+output.name)
+    print("Verified:",output.name,digest)
+
 def get_assets(target):
-    for repo, asset, name, digest in ASSETS:
-        output = target / name
-        require(not output.exists(), "Refusing to replace an asset")
-        subprocess.run(["curl","--proto","=https","--proto-redir","=https","--fail","--location","--silent","--show-error","--retry","2",
-                        "--max-time","120","--header","Accept: application/octet-stream",
-                        f"https://api.github.com/repos/{repo}/releases/assets/{asset}","--output",str(output)],check=True)
-        require(hashlib.sha256(output.read_bytes()).hexdigest()==digest,"Asset mismatch: "+name)
-        if name=="dylibify":
-            output.chmod(0o755)
-        print("Verified:",name,digest)
+    machine = platform.machine()
+    require(platform.system()=="Darwin" and machine in HOST_TOOLS,"Use a macOS host with Xcode")
+    for repo, asset, name, digest in ASSETS+[HOST_TOOLS[machine]]:
+        fetch(f"https://api.github.com/repos/{repo}/releases/assets/{asset}",target/name,digest)
+    (target/"ldid").chmod(0o755)
+    # LiveContainer distributes an arm64-only host executable. Use exactly
+    # its v1.0 source and build with the native host compiler on both Macs.
+    source=target/"dylibify-mac.m"
+    fetch(f"https://raw.githubusercontent.com/LiveContainer/dylibify/{TOOL_COMMIT}/main.m", source, TOOL_SOURCE_SHA)
+    require(not (target/"dylibify").exists(), "Refusing to replace a tool")
+    subprocess.run(["xcrun","--sdk","macosx","clang",str(source),"-framework","Foundation","-fobjc-arc",
+                    "-o",str(target/"dylibify")],check=True)
+    for tool in ("dylibify","ldid"):
+        arches = subprocess.check_output(["lipo", "-archs", str(target/tool)], text=True).split()
+        require(machine in arches, "Wrong host architecture: " + tool)
 
 if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)

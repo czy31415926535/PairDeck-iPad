@@ -1,6 +1,8 @@
 // PairDeck • 并舟 — first-party SwiftUI panel for iPad.
 // SPDX-License-Identifier: AGPL-3.0-only
 import SwiftUI
+import UIKit
+import Combine
 import Network
 
 @available(iOS 16.0, *)

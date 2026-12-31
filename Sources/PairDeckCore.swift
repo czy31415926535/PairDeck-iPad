@@ -1,6 +1,7 @@
 // PairDeck • 并舟 — shared by the host, SideStoreSupport and macOS tests.
 // SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
+import CoreGraphics
 
 enum PDProblem: String, CaseIterable {
     case extensionMissing, network, pairing, link, login, server, appGroup, signing
